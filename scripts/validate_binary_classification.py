@@ -1,5 +1,4 @@
 import pandas as pd
-import numpy as np
 import json
 import requests
 from sqlalchemy import create_engine, text
@@ -10,10 +9,10 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 from tqdm import tqdm
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from sklearn.metrics import roc_curve, auc, accuracy_score, confusion_matrix
+from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, roc_auc_score
 
 API_URL = "http://localhost:5000/api/predict"
-OUTPUT_PATH = "data/artifacts/validation_results.csv"
+OUTPUT_PATH = "data/artifacts/validation_results_pv_pixel_fraction.csv"
 TRAINING_DATA_PATH = "data/training/training.csv"
 META_PATH = "data/artifacts/validate_binary_classification/test_metadata.json"
 MAX_WORKERS = 4
@@ -62,18 +61,33 @@ def validate_single_row(row):
 
     for attempt in range(RETRIES):
         try:
-            response = requests.post(API_URL, json={"building_geojson": {
-                                     "geometry": geojson}}, timeout=120)
-            if response.status_code == 200:
-                data = response.json()
-                return {
-                    "poly_id": poly_id,
-                    "ground_truth": int(row['label']),
-                    "prediction": 1 if data['classification']['is_pv'] else 0,
-                    "score": data['classification']['score'],
-                    "area_sqm": area_sqm
-                }
-        except Exception:
+            with requests.post(
+                API_URL,
+                json={"building_geojson": {"geometry": geojson}},
+                timeout=120,
+                stream=True,
+            ) as response:
+                response.raise_for_status()
+                for line in response.iter_lines():
+                    if not line:
+                        continue
+                    data = json.loads(line)
+                    if data["status"] == "error":
+                        raise RuntimeError(data["message"])
+                    if data["status"] == "success":
+                        classification = data["classification"]
+                        return {
+                            "poly_id": poly_id,
+                            "ground_truth": int(row["label"]),
+                            "prediction": int(classification["is_pv"]),
+                            "score": classification["score"],
+                            "pv_pixel_count": classification["pv_pixel_count"],
+                            "valid_pixel_count": classification["valid_pixel_count"],
+                            "area_sqm": area_sqm,
+                        }
+        except (requests.RequestException, ValueError, KeyError, RuntimeError) as error:
+            if attempt == RETRIES - 1:
+                return {"error": f"Failed API call for {poly_id}: {error}"}
             time.sleep(2)
     return {"error": f"Failed API call for {poly_id}"}
 
@@ -87,17 +101,11 @@ def analyze_and_plot(df):
     print(f"\n📊 Analyzing {len(df)} successful validations...")
 
     y_true = df['ground_truth']
-    y_score = df['score']
-
-    fpr, tpr, thresholds = roc_curve(y_true, y_score)
-    roc_auc = auc(fpr, tpr)
-
-    accuracies = [accuracy_score(y_true, y_score >= t) for t in thresholds]
-    best_acc_threshold = thresholds[np.argmax(accuracies)]
-
-    print("═"*50)
-    print(f"AUC: {roc_auc:.4f} | Optimal Threshold: {best_acc_threshold:.2f}")
-    print("═"*50)
+    y_pred = df['prediction']
+    print(f"Accuracy: {accuracy_score(y_true, y_pred):.4f}")
+    print(f"F1: {f1_score(y_true, y_pred, zero_division=0):.4f}")
+    if y_true.nunique() == 2:
+        print(f"AUC: {roc_auc_score(y_true, df['score']):.4f}")
 
     bins = [0, 100, 200, 500, 1000, 5000, 1000000]
     labels = ['<100', '100-200', '200-500', '500-1k', '1k-5k', '>5k']
@@ -105,15 +113,14 @@ def analyze_and_plot(df):
 
     size_stats = df.groupby('size_bin', observed=True).apply(
         lambda g: pd.Series({
-            'recall': (((g['score'] >= best_acc_threshold).astype(int) == 1) & (g['ground_truth'] == 1)).sum() / (g['ground_truth'] == 1).sum() if (g['ground_truth'] == 1).sum() > 0 else np.nan,
+            'recall': ((g['prediction'] == 1) & (g['ground_truth'] == 1)).sum() / (g['ground_truth'] == 1).sum() if (g['ground_truth'] == 1).sum() > 0 else np.nan,
             'samples': len(g)
         })
     )
     print(size_stats)
 
     fig, axes = plt.subplots(1, 2, figsize=(15, 6))
-    y_pred = (y_score >= best_acc_threshold).astype(int)
-    sns.heatmap(confusion_matrix(y_true, y_pred), annot=True,
+    sns.heatmap(confusion_matrix(y_true, y_pred, labels=[0, 1]), annot=True,
                 fmt='d', cmap='Blues', ax=axes[0])
     axes[0].set_title("Confusion Matrix")
 
@@ -137,15 +144,11 @@ def run_validation():
     processed_ids = set()
     all_results = []
     if os.path.exists(OUTPUT_PATH) and os.path.getsize(OUTPUT_PATH) > 0:
-        try:
-            df_existing = pd.read_csv(OUTPUT_PATH)
-            if not df_existing.empty:
-                all_results = df_existing.to_dict('records')
-                processed_ids = set(str(x)
-                                    for x in df_existing['poly_id'].unique())
-                print(f"🔄 Resuming: {len(processed_ids)} already processed.")
-        except Exception:
-            os.remove(OUTPUT_PATH)
+        df_existing = pd.read_csv(OUTPUT_PATH, dtype={"poly_id": str})
+        if not df_existing.empty:
+            all_results = df_existing.to_dict('records')
+            processed_ids = set(df_existing['poly_id'])
+            print(f"🔄 Resuming: {len(processed_ids)} already processed.")
 
     df_train = pd.read_csv(TRAINING_DATA_PATH, on_bad_lines='skip')
     df_train['parent_poly_id'] = df_train['parent_poly_id'].astype(str)

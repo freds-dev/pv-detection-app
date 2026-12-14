@@ -15,6 +15,7 @@ import rasterio
 import shutil
 
 import prediction_utils as pu
+from building_classification import classify_building_pixels
 
 app = flask.Flask(__name__)
 pu.setup_logging()
@@ -44,7 +45,6 @@ except Exception as e:
         "Please check your config.yaml and ensure PostGIS is running.")
     exit(1)
 
-THRESHOLD = 0.715
 MODEL = None
 
 R_MODEL_PATH = os.path.abspath("data/artifacts/rf/model_final.rds")
@@ -177,14 +177,11 @@ def predict():
             preds_path = os.path.join(r_script_dir, "prediction_results.csv")
             r_preds = pd.read_csv(preds_path)
             pv_col = [c for c in r_preds.columns if 'PV' in c or 'X1' in c][0]
-            proba = r_preds[pv_col].values.reshape((H, W))
+            proba = r_preds[pv_col].values.reshape((H, W)).copy()
             proba[building_mask == 0] = np.nan
 
-            valid_pixels = proba[building_mask == 1]
-            valid_pixels = valid_pixels[~np.isnan(valid_pixels)]
-            pv_score = float(np.percentile(valid_pixels, 90)
-                             ) if len(valid_pixels) > 0 else 0.0
-            is_pv = pv_score >= THRESHOLD
+            classification = classify_building_pixels(proba)
+            classification["text"] = "PV Detected" if classification["is_pv"] else "No PV Detected"
 
             layer_urls = {}
             png_bounds = tuple(gpd.GeoSeries(
@@ -228,11 +225,7 @@ def predict():
                 "status": "success",
                 "layers": layer_urls,
                 "bounds": png_bounds_leaflet,
-                "classification": {
-                    "is_pv": is_pv,
-                    "score": round(pv_score, 3),
-                    "text": "PV Detected" if is_pv else "No PV Detected"
-                }
+                "classification": classification
             }
             yield json.dumps(final_result) + "\n"
 

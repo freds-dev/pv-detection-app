@@ -495,7 +495,7 @@
               const tooltipContent = `
                         <div style="text-align: center; line-height: 1.2;">
                             <strong style="color: ${statusColor}; font-size: 13px;">${result.text}</strong><br>
-                            <span style="font-size: 11px; color: #555;">Score: ${result.score}</span>
+                            <span style="font-size: 11px; color: #555;">PV pixels: ${(100 * result.score).toFixed(2)}% (${result.pv_pixel_count}/${result.valid_pixel_count})</span>
                         </div>
                     `;
 
